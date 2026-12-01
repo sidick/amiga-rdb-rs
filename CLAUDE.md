@@ -43,6 +43,12 @@ cargo +nightly fuzz run parse fuzz/corpus/parse fuzz/seeds -- -max_total_time=60
 
 Neither differential suite runs without its env var set — they're `#[test]`s that return immediately otherwise, so the default `cargo test` needs no external tool. CI runs the `rdbtool` differential (it installs amitools) and a 60-second fuzz smoke on every push; the AmiPart oracle is local-only (no package to install in CI).
 
+## Commits and releases
+
+Releases are cut by **release-please** (`.github/workflows/release-please.yml`), not by hand. The repository squash-merges, so the **PR title is the commit** and must be a Conventional Commit: `feat: ...` (minor bump), `fix: ...` (patch), `feat!: ...`/`fix!: ...` for a breaking change (a minor bump while pre-1.0), and `docs:`/`chore:`/`ci:`/`test:`/`refactor:` for work that should not appear in the changelog or trigger a release. A title without a prefix is silently left out of the changelog.
+
+release-please keeps one release PR open with the `Cargo.toml` bump and the `CHANGELOG.md` entry; merging it tags `vX.Y.Z`, creates the GitHub release and runs `cargo publish` through crates.io Trusted Publishing. **Never merge the release PR, tag, or publish without an explicit instruction to release** — and never bump the version in `Cargo.toml` or edit `CHANGELOG.md`/`.release-please-manifest.json` by hand; they are release-please's files.
+
 Everything lives in one file, `src/lib.rs` (~13k lines, roughly half of it tests) — there is no module split to navigate.
 
 ## Architecture

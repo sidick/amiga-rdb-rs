@@ -1285,6 +1285,28 @@ truncation tests, and AmiPart running as a second differential oracle.
       read-complete being a coherent first release; semver honestly
       since — 0.3.0 for milestone 2+3, 0.4.0 for the review-fix API
       breaks, all pre-1.0 and none silent.
+- [x] **Release automation** (2026-12): releases through 0.4.1 were
+      cut by hand — tag, `gh release create`, `cargo publish`, in that
+      order, from a checkout someone had to trust was the CI-green one.
+      From the release after 0.4.1 that sequence is release-please's
+      (`.github/workflows/release-please.yml`): it keeps one release PR
+      open carrying the version bump and the `CHANGELOG.md` entry
+      derived from Conventional Commit PR titles (the repository
+      squash-merges, so the PR title *is* the commit), and merging that
+      PR is the whole act of releasing — the tag, the GitHub release and
+      the `cargo publish` follow from it. Three decisions worth keeping:
+      the merge stays a human one, so "never release without being
+      asked" survives as "never merge the release PR without being
+      asked"; publishing uses crates.io Trusted Publishing (OIDC), so
+      there is no registry token stored in the repository; and because
+      a PR opened by `GITHUB_TOKEN` does not trigger `pull_request`
+      workflows, the release workflow dispatches CI onto the release
+      branch itself, so the commit that gets tagged has been through the
+      same gates as every other. Pre-1.0, a breaking change bumps the
+      minor (`bump-minor-pre-major`), as 0.4.0 did by hand. The four
+      PRs merged between 0.4.1 and the switch (#9–#12) predate the
+      convention; their descriptions carry a `BEGIN_COMMIT_OVERRIDE`
+      block so the first generated changelog still names them.
 - [x] **Docs**: every public item documented (`#![deny(missing_docs)]`
       once the surface settles); one worked example in the crate docs
       showing disk → partitions → `PartitionSource` → filesystem crate.
