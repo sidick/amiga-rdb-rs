@@ -299,7 +299,11 @@ want.
       `CHAIN_END`, and it is what a caller partitioning in a later step
       wants.
 
-      **Reserved-area policy, observed versus exposed.** rdbtool's own
+      **Reserved-area policy, observed versus exposed.** *(The default
+      this paragraph settles on — the first cylinder — was superseded
+      in 2026-12 by the 512 KiB entry that follows it; the reasoning is
+      kept as written, and `reserved_blocks(one cylinder)` still
+      produces exactly this layout.)* rdbtool's own
       default *is* a fixed constant, which is the tension this item
       predicted: it reserves the disk's whole **first cylinder**
       (`rdb_RDBBlocksLo` 0, `rdb_RDBBlocksHi = cyl_blocks - 1`,
@@ -318,6 +322,109 @@ want.
       an area of *n* blocks holds *n − 1* RDB structures, so the FSHD +
       LSEG payloads of the next item will need the override or the
       growth path, not the first cylinder.
+- [x] **Default area: 512 KiB, not the first cylinder** (2026-12). The
+      policy above, revisited once milestone 3 made the gap visible. A
+      disk initialised first and given its filesystem driver later —
+      `RdbBuilder` with partitions and no `filesystem`, then
+      `RdbEditor::add_filesystem` — had nowhere to put the driver: one
+      cylinder is 16 KiB at the smallest synthesised geometry and 64 KiB
+      on a 2 GiB disk, and pfs3aio alone is about 76 KiB. Nor could the
+      editor rescue it: a `Placement::Size` partition is packed onto the
+      cylinder straight after the area, and `expand_rdb_area` only takes
+      blocks no partition owns, so the commit is `RdbAreaTooSmall` and
+      the expansion `RdbAreaBlocked` with nothing short of moving a
+      partition left to try. The room has to be leased when the disk is
+      laid out. The default is now **enough whole cylinders to cover
+      `RDB_DEFAULT_AREA_BYTES` (512 KiB), capped at a sixteenth of the
+      disk's cylinders, never less than one** — `max(1, min(ceil(512 KiB
+      / cylinder bytes), cylinders / 16))`, which is exactly what
+      upstream `rdbtool` moved to after 0.8.1
+      ([amitools PR 296](https://github.com/cnvogelg/amitools/pull/296)),
+      and the same order of room AmiPart reserves on a fresh disk (~630
+      blocks, about 315 KiB — `docs/amipart-survey.md`). The rule was
+      *observed*, not only read: a build of amitools `main`
+      (0.10.2.dev8, the first with PR 296) writes `rdb_LoCylinder` 4,
+      32, 32, 8, 2 and 1 for 1 MiB, 10 MiB, 100 MiB, 2 GiB, 8 GiB and
+      64 GiB images, which is the table
+      `default_area_is_512_kib_of_whole_cylinders_capped_at_a_sixteenth`
+      pins. It is not the CI oracle because it is not a release. The needed-plus-headroom branch
+      is unchanged and still wins when the build itself stores more.
+      **The cost** is the interop argument the policy above was resolved
+      on: default layouts no longer match the pinned 0.8.1 oracle's
+      plain `init` (a 10 MiB disk's partitions now start on cylinder 32,
+      not 1). The differential stays pinned at 0.8.1 regardless — it is
+      the oracle every other default was observed against — so the tests
+      that compare a build against it pin the area explicitly with
+      `reserved_blocks`, and `rdbtool_0_8_1_init_matches_both_area_policies`
+      checks both directions byte for byte (`init` against one cylinder,
+      `init rdb_cyls=N` against the new default). The editor's
+      crash-shape and remap tests pin one cylinder too, their cylinder
+      arithmetic being about the edit and not the area.
+      **`reserved_blocks(geometry.cylinder_blocks())` reproduces the old
+      layout exactly**, for a caller matching an image made by 0.8.1 or
+      by this crate before the change; `a_driver_added_after_init_fits_the_default_area`
+      is the motivating scenario as a test, both halves — it works under
+      the default and is refused, unrecoverably, under one cylinder.
+
+      - [x] **The default yields to explicit cylinders.** With the
+            512 KiB default a 10 MiB disk's area covers cylinders 0–31,
+            so `PartitionSpec::by_cylinders(1, 100)` — which built in
+            0.5.0 — became `PartitionOverlapsRdbArea`. An exact cylinder
+            is a stated intent and the 512 KiB a convenience, so when
+            `reserved_blocks` is unset the convenience part is further
+            capped at the lowest `Placement::Cylinders` `low` (in whole
+            cylinders), i.e. the area ends right below the lowest
+            explicit partition. **It yields no further than the floor**,
+            which is exactly the 0.5.0 default: `max(one cylinder, rdsk
+            + needed + RDB_HEADROOM_BLOCKS)`. So `by_cylinders(0, …)` is
+            still refused, and a build whose own blocks need more than
+            the room below the explicit partition is still refused by
+            the existing overlap check — the same outcome as 0.5.0, never
+            a silent overlap. An explicit `reserved_blocks(n)` never
+            yields; `Placement::Size` partitions have no say (they are
+            placed *after* the area, so it cannot yield to them).
+            **A deliberate departure from upstream** amitools PR 296:
+            `rdbtool`'s default does not depend on partitions at all,
+            its `init` running before any `add`. This crate builds in
+            one step and *can* see the partitions, and using that keeps
+            cloning a layout by cylinders — from a 0.5.0 build, from
+            0.8.1, from any disk partitioned from cylinder 1 — working.
+            Tests: `the_default_area_yields_to_explicit_cylinders`,
+            `the_default_area_yields_no_further_than_its_floor`,
+            `the_yield_with_sized_and_explicit_partitions_mixed`. The
+            last pins one corner honestly: a *sized* partition added
+            before a low explicit range packs from the yielded
+            `rdb_LoCylinder` and so collides with that range
+            (`PartitionsOverlap`), where over 0.5.0's one cylinder a
+            small enough one would have fitted in front of it. A caller
+            who wants a partition below an explicit range gives it
+            explicit cylinders too (`layout()` says where they may
+            start).
+      - [x] **`RdbBuilder::layout()`, a public dry run.** With the area
+            depending on the partitions, a caller sizing a partition to
+            fill the disk can no longer assume "everything after cylinder
+            0", and the layout computation was private. `layout(&self) ->
+            Result<RdbLayout, BuildError<Infallible>>` returns exactly
+            what `build` would write — the private computation is now
+            `layout_for(sink_blocks)`, and both call it, so the two
+            cannot disagree; `build` adds only the sink's checks (block
+            size against the geometry's, `SinkTooSmall`). The dry run
+            checks the geometry's block size as `build` checks the
+            sink's, since the computation assumes a sane one. `Io` is
+            `Infallible` because nothing does I/O — and since
+            `Infallible` is `Display + Error + Clone + Eq`, `BuildError`'s
+            impls apply unchanged. **Adding `by_cylinders(lo, hi)` at the
+            previewed `lo_cylinder` does not move it**, despite the extra
+            `PART` block — the yield stops at `lo_cylinder` exactly —
+            except in one edge: the floor set the area and ended it on a
+            cylinder boundary (`high_rdsk_block + 1 + RDB_HEADROOM_BLOCKS
+            == lo_cylinder * cyl_blocks`), so one more block spills into
+            the next cylinder; the result is then `PartitionOverlapsRdbArea`
+            naming the cylinder that holds. Documented on `layout()` and
+            pinned by `a_range_at_the_previewed_lo_cylinder_does_not_move_it`;
+            `layout_is_what_build_writes` and
+            `layout_refuses_what_build_refuses` hold the two to the same
+            answers.
 - [x] **FSHD + LSEG writing**: `RdbBuilder::filesystem(FileSystemSpec)`,
       matching the `PartitionSpec` idiom — `FileSystemSpec::new(dostype,
       binary)` plus `version(major, minor)` and setters for the
@@ -376,7 +483,9 @@ want.
       error variants. This is the first thing that makes the growth path
       matter: a 50 KB driver is 103 blocks against a partition's one, so
       the default area moves well past `rdbtool`'s first cylinder and
-      `rdb_LoCylinder` with it. (`rdbtool` refuses this case outright —
+      `rdb_LoCylinder` with it *(true of the one-cylinder default of
+      the time; under the 512 KiB default a driver this size fits
+      without growth)*. (`rdbtool` refuses this case outright —
       "no space in RDB left" — having fixed the area at creation time.)
       Write order tightened to match: each LSEG chain, then its FSHD,
       then the PART blocks, then the RDSK — every block written only
