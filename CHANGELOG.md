@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.6.0](https://github.com/sidick/amiga-rdb-rs/compare/v0.5.0...v0.6.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* RdbBuilder's default RDB area is now 512 KiB of whole cylinders (capped at 1/16 of the disk, minimum one cylinder) instead of the first cylinder, so rdb_RDBBlocksHi and rdb_LoCylinder are higher on newly built images: Placement::Size partitions start later, and a Placement::Cylinders partition below the new rdb_LoCylinder is now refused with PartitionOverlapsRdbArea. Call reserved_blocks(geometry.cylinder_blocks() as u32) to get the old layout. Co-Authored-By: Claude <noreply@anthropic.com> Claude-Session: https://claude.ai/code/session_01AESscrtqwB8oEd1tCGRg6p
+
+### Features
+
+* reserve 512 KiB for the RDB area by default ([#16](https://github.com/sidick/amiga-rdb-rs/issues/16)) ([9a6f3f8](https://github.com/sidick/amiga-rdb-rs/commit/9a6f3f8ab62cb1f2927ca27a833dd23f7a6c78a0))
+
 ## [0.5.0](https://github.com/sidick/amiga-rdb-rs/compare/v0.4.1...v0.5.0) (2026-12-01)
 
 
