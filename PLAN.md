@@ -299,7 +299,11 @@ want.
       `CHAIN_END`, and it is what a caller partitioning in a later step
       wants.
 
-      **Reserved-area policy, observed versus exposed.** rdbtool's own
+      **Reserved-area policy, observed versus exposed.** *(The default
+      this paragraph settles on — the first cylinder — was superseded
+      in 2026-12 by the 512 KiB entry that follows it; the reasoning is
+      kept as written, and `reserved_blocks(one cylinder)` still
+      produces exactly this layout.)* rdbtool's own
       default *is* a fixed constant, which is the tension this item
       predicted: it reserves the disk's whole **first cylinder**
       (`rdb_RDBBlocksLo` 0, `rdb_RDBBlocksHi = cyl_blocks - 1`,
@@ -336,8 +340,14 @@ want.
       / cylinder bytes), cylinders / 16))`, which is exactly what
       upstream `rdbtool` moved to after 0.8.1
       ([amitools PR 296](https://github.com/cnvogelg/amitools/pull/296)),
-      and about what HDToolBox and AmiPart reserve (AmiPart's ~630
-      blocks, `docs/amipart-survey.md`). The needed-plus-headroom branch
+      and the same order of room AmiPart reserves on a fresh disk (~630
+      blocks, about 315 KiB — `docs/amipart-survey.md`). The rule was
+      *observed*, not only read: a build of amitools `main`
+      (0.10.2.dev8, the first with PR 296) writes `rdb_LoCylinder` 4,
+      32, 32, 8, 2 and 1 for 1 MiB, 10 MiB, 100 MiB, 2 GiB, 8 GiB and
+      64 GiB images, which is the table
+      `default_area_is_512_kib_of_whole_cylinders_capped_at_a_sixteenth`
+      pins. It is not the CI oracle because it is not a release. The needed-plus-headroom branch
       is unchanged and still wins when the build itself stores more.
       **The cost** is the interop argument the policy above was resolved
       on: default layouts no longer match the pinned 0.8.1 oracle's
@@ -413,7 +423,9 @@ want.
       error variants. This is the first thing that makes the growth path
       matter: a 50 KB driver is 103 blocks against a partition's one, so
       the default area moves well past `rdbtool`'s first cylinder and
-      `rdb_LoCylinder` with it. (`rdbtool` refuses this case outright —
+      `rdb_LoCylinder` with it *(true of the one-cylinder default of
+      the time; under the 512 KiB default a driver this size fits
+      without growth)*. (`rdbtool` refuses this case outright —
       "no space in RDB left" — having fixed the area at creation time.)
       Write order tightened to match: each LSEG chain, then its FSHD,
       then the PART blocks, then the RDSK — every block written only

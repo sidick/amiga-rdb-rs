@@ -3581,7 +3581,11 @@ impl RdbBuilder {
     /// fits only in room reserved now, because the first partition is
     /// packed straight after the area and
     /// [`RdbEditor::expand_rdb_area`] cannot take blocks a partition
-    /// owns.
+    /// owns. On a very small disk the sixteenth-of-the-disk cap means
+    /// the default is *not* that room — below roughly 1.5 MiB at
+    /// 512-byte blocks it is under the 80-odd KiB a typical driver
+    /// needs — so a caller who knows a driver is coming to such a disk
+    /// should either build with it or say so here.
     ///
     /// **The override** is for a caller reproducing an existing image's
     /// area, or one who knows exactly what it will store. In particular
@@ -3967,9 +3971,10 @@ impl RdbBuilder {
     /// the cylinder straight after it, and
     /// [`RdbEditor::expand_rdb_area`] takes only blocks no partition
     /// owns. The room has to be leased when the disk is laid out, which
-    /// is here. Half a megabyte is what HDToolBox and AmiPart end up
-    /// reserving too, and it is noise on any disk large enough to want a
-    /// driver in its RDB.
+    /// is here. Half a megabyte is the same order as what AmiPart
+    /// reserves on a fresh disk (about 630 blocks, some 315 KiB — see
+    /// `docs/amipart-survey.md`), and it is noise on any disk large
+    /// enough to want a driver in its RDB.
     ///
     /// The sixteenth-of-the-disk cap is for the images where it is not
     /// noise: a floppy-sized test image keeps nearly all of itself for
@@ -3990,12 +3995,18 @@ impl RdbBuilder {
     /// what it is about to store.
     fn default_reserved_blocks(&self, cyl_blocks: u64, needed: u64) -> u64 {
         let g = self.geometry;
-        // Saturating, not checked: a cylinder too large for a `u64` of
-        // bytes is certainly larger than half a megabyte, and the answer
-        // for that is one cylinder either way.
+        // Saturating throughout, not checked: a hand-built `Geometry`
+        // may hold anything, and a cylinder too large for a `u64` of
+        // bytes is certainly larger than half a megabyte — the answer
+        // for that is one cylinder, which is what a saturated numerator
+        // over a saturated divisor gives. The rounding-up addition has
+        // to saturate too: it is the one place the two meet, and left
+        // plain it was an overflow panic where the caller is owed a
+        // `BuildError`. (`layout` has already refused a zero cylinder;
+        // the `max` only keeps the division total. `div_ceil` is newer
+        // than this crate's MSRV.)
         let cyl_bytes = cyl_blocks.saturating_mul(g.block_size as u64).max(1);
-        // (`div_ceil` is newer than this crate's MSRV.)
-        let wanted_cyls = (RDB_DEFAULT_AREA_BYTES + cyl_bytes - 1) / cyl_bytes;
+        let wanted_cyls = RDB_DEFAULT_AREA_BYTES.saturating_add(cyl_bytes - 1) / cyl_bytes;
         let disk_cap_cyls = g.cylinders as u64 / RDB_DEFAULT_AREA_DISK_DIVISOR;
         let default_cyls = wanted_cyls.min(disk_cap_cyls).max(1);
         let default_area = default_cyls.saturating_mul(cyl_blocks);
@@ -4164,8 +4175,9 @@ impl RdbBuilder {
 /// area cannot usually be grown once a partition sits after it, so a
 /// driver added by a later [`RdbEditor::add_filesystem`] fits only if
 /// the room was reserved when the disk was created. The figure is
-/// `rdbtool`'s (amitools PR 296, after 0.8.1), and about what HDToolBox
-/// and AmiPart reserve. [`RdbBuilder::reserved_blocks`] overrides it.
+/// `rdbtool`'s (amitools PR 296, after 0.8.1), observed on a build of
+/// its `main` branch; AmiPart reserves the same order of room on a fresh
+/// disk, about 315 KiB. [`RdbBuilder::reserved_blocks`] overrides it.
 pub const RDB_DEFAULT_AREA_BYTES: u64 = 512 * 1024;
 
 /// The default RDB area never takes more than one part in this many of
@@ -9539,9 +9551,17 @@ mod tests {
     /// tests never cared about. The differential tests pin it for a
     /// harder reason: the oracle *is* 0.8.1.
     fn ten_mib_one_cylinder_area() -> RdbBuilder {
-        RdbBuilder::for_size(TEN_MIB, 512)
-            .unwrap()
-            .reserved_blocks(32)
+        one_cylinder_area(RdbBuilder::for_size(TEN_MIB, 512).unwrap())
+    }
+
+    /// Pin a builder's RDB area to its geometry's first cylinder,
+    /// whatever size that cylinder is — the one spelling of "the area
+    /// `rdbtool` 0.8.1 reserves", so a fixture cannot go on pinning a
+    /// literal 32 blocks past the day its geometry stops having
+    /// 32-block cylinders.
+    fn one_cylinder_area(builder: RdbBuilder) -> RdbBuilder {
+        let cyl_blocks = builder.geometry.cylinder_blocks() as u32;
+        builder.reserved_blocks(cyl_blocks)
     }
 
     /// Build into a blank disk and hand back both. Every builder test
@@ -9897,6 +9917,17 @@ mod tests {
         const MIB: u64 = 1024 * KIB;
         const GIB: u64 = 1024 * MIB;
         // (bytes, block size, (cylinders, heads, sectors), area cylinders)
+        //
+        // The six `for_size` rows at 512-byte blocks were read off the
+        // oracle itself, not only derived: `rdbtool <img> create
+        // size=N + init` on a build of amitools `main` (0.10.2.dev8,
+        // 2026-12, the first to carry PR 296) writes `rdb_LoCylinder`
+        // 4, 32, 32, 8, 2 and 1 for 1 MiB, 10 MiB, 100 MiB, 2 GiB,
+        // 8 GiB and 64 GiB, with `rdb_RDBBlocksHi` to match. An
+        // unreleased build cannot be the pinned CI oracle, so the
+        // observation is recorded here; the 4 KiB rows and the PC-ish
+        // one are the formula's, there being no released `rdbtool` to
+        // ask.
         let cases = [
             // 64 cylinders of 16 KiB: 512 KiB would be 32 of them, half
             // the disk, so the cap of 64 / 16 = 4 wins — 64 KiB.
@@ -9949,6 +9980,64 @@ mod tests {
             let capped = area_cyls as u64 == g.cylinders as u64 / 16;
             assert!(capped || area_blocks * bs as u64 >= RDB_DEFAULT_AREA_BYTES);
         }
+    }
+
+    /// The other side of the `max` on an ordinary disk: where the cap
+    /// does not bind and the default is its full 512 KiB, a build that
+    /// stores more than that still gets what it needs plus headroom.
+    /// The two growth tests elsewhere both sit on capped disks, which
+    /// is where the branch is easy to reach; this is the common
+    /// geometry, and the crossover itself — one `LSEG` block either
+    /// side of it.
+    #[test]
+    fn the_uncapped_default_still_yields_to_a_larger_build() {
+        let area_for = |lseg_blocks: usize| {
+            RdbBuilder::for_size(TEN_MIB, 512)
+                .unwrap()
+                .partition(PartitionSpec::by_size(1024 * 1024))
+                .filesystem(FileSystemSpec::new(
+                    0x444F_5307,
+                    fake_driver(lseg_blocks * LSEG_PAYLOAD),
+                ))
+                .layout::<()>(None)
+                .unwrap()
+        };
+        let default_blocks = TEN_MIB_LO_CYL * 32;
+        let headroom = RDB_HEADROOM_BLOCKS as u32;
+        // RDSK + PART + FSHD + n LSEG blocks, plus headroom, is exactly
+        // the default's 1024 blocks at this n: the default still holds.
+        let n = (default_blocks - 3 - headroom) as usize;
+        let at = area_for(n);
+        assert_eq!(at.rdb_blocks_hi, default_blocks - 1);
+        assert_eq!(at.lo_cylinder, TEN_MIB_LO_CYL);
+        // One more block and the build's own need wins: the area is
+        // 1025 blocks, which ends one block into cylinder 32, so the
+        // partitions start on 33.
+        let past = area_for(n + 1);
+        assert_eq!(past.rdb_blocks_hi, default_blocks);
+        assert_eq!(past.lo_cylinder, TEN_MIB_LO_CYL + 1);
+        assert_eq!(past.partitions[0].low_cyl, TEN_MIB_LO_CYL + 1);
+    }
+
+    /// A hand-built [`Geometry`] may hold anything, and the area
+    /// arithmetic must answer an absurd one with an error, not a panic.
+    /// This one's cylinder is 2^56 blocks — 2^65 bytes, which saturates
+    /// — and the rounding-up addition over a saturated cylinder was an
+    /// overflow panic in the first cut of the 512 KiB default. One
+    /// cylinder is the default, it does not fit the format's 32-bit
+    /// `rdb_RDBBlocksHi`, and that is what the caller is told.
+    #[test]
+    fn an_absurd_geometry_is_refused_not_panicked_on() {
+        let geometry = Geometry {
+            cylinders: 100,
+            heads: 1 << 28,
+            sectors: 1 << 28,
+            block_size: 512,
+        };
+        assert!(matches!(
+            RdbBuilder::new(geometry).layout::<()>(None),
+            Err(BuildError::RdbAreaTooSmall { .. })
+        ));
     }
 
     /// `reserved_blocks(one cylinder)` reproduces the layout this
@@ -12487,7 +12576,8 @@ mod tests {
         })
         // Pinned to one cylinder: the default would cap at 128 / 16 = 8
         // cylinders and swallow DH0's start at 4, and the remap tests
-        // are about partition extents, not the area.
+        // are about partition extents, not the area. (32 blocks is
+        // this geometry's one cylinder: one head of 32 sectors.)
         .reserved_blocks(32)
         .partition(PartitionSpec::by_cylinders(4, 59).named("DH0"))
         .partition(PartitionSpec::by_cylinders(64, 119).named("DH1"))
