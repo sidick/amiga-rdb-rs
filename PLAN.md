@@ -318,6 +318,43 @@ want.
       an area of *n* blocks holds *n − 1* RDB structures, so the FSHD +
       LSEG payloads of the next item will need the override or the
       growth path, not the first cylinder.
+- [x] **Default area: 512 KiB, not the first cylinder** (2026-12). The
+      policy above, revisited once milestone 3 made the gap visible. A
+      disk initialised first and given its filesystem driver later —
+      `RdbBuilder` with partitions and no `filesystem`, then
+      `RdbEditor::add_filesystem` — had nowhere to put the driver: one
+      cylinder is 16 KiB at the smallest synthesised geometry and 64 KiB
+      on a 2 GiB disk, and pfs3aio alone is about 76 KiB. Nor could the
+      editor rescue it: a `Placement::Size` partition is packed onto the
+      cylinder straight after the area, and `expand_rdb_area` only takes
+      blocks no partition owns, so the commit is `RdbAreaTooSmall` and
+      the expansion `RdbAreaBlocked` with nothing short of moving a
+      partition left to try. The room has to be leased when the disk is
+      laid out. The default is now **enough whole cylinders to cover
+      `RDB_DEFAULT_AREA_BYTES` (512 KiB), capped at a sixteenth of the
+      disk's cylinders, never less than one** — `max(1, min(ceil(512 KiB
+      / cylinder bytes), cylinders / 16))`, which is exactly what
+      upstream `rdbtool` moved to after 0.8.1
+      ([amitools PR 296](https://github.com/cnvogelg/amitools/pull/296)),
+      and about what HDToolBox and AmiPart reserve (AmiPart's ~630
+      blocks, `docs/amipart-survey.md`). The needed-plus-headroom branch
+      is unchanged and still wins when the build itself stores more.
+      **The cost** is the interop argument the policy above was resolved
+      on: default layouts no longer match the pinned 0.8.1 oracle's
+      plain `init` (a 10 MiB disk's partitions now start on cylinder 32,
+      not 1). The differential stays pinned at 0.8.1 regardless — it is
+      the oracle every other default was observed against — so the tests
+      that compare a build against it pin the area explicitly with
+      `reserved_blocks`, and `rdbtool_0_8_1_init_matches_both_area_policies`
+      checks both directions byte for byte (`init` against one cylinder,
+      `init rdb_cyls=N` against the new default). The editor's
+      crash-shape and remap tests pin one cylinder too, their cylinder
+      arithmetic being about the edit and not the area.
+      **`reserved_blocks(geometry.cylinder_blocks())` reproduces the old
+      layout exactly**, for a caller matching an image made by 0.8.1 or
+      by this crate before the change; `a_driver_added_after_init_fits_the_default_area`
+      is the motivating scenario as a test, both halves — it works under
+      the default and is refused, unrecoverably, under one cylinder.
 - [x] **FSHD + LSEG writing**: `RdbBuilder::filesystem(FileSystemSpec)`,
       matching the `PartitionSpec` idiom — `FileSystemSpec::new(dostype,
       binary)` plus `version(major, minor)` and setters for the
