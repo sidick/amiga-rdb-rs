@@ -365,6 +365,66 @@ want.
       by this crate before the change; `a_driver_added_after_init_fits_the_default_area`
       is the motivating scenario as a test, both halves — it works under
       the default and is refused, unrecoverably, under one cylinder.
+
+      - [x] **The default yields to explicit cylinders.** With the
+            512 KiB default a 10 MiB disk's area covers cylinders 0–31,
+            so `PartitionSpec::by_cylinders(1, 100)` — which built in
+            0.5.0 — became `PartitionOverlapsRdbArea`. An exact cylinder
+            is a stated intent and the 512 KiB a convenience, so when
+            `reserved_blocks` is unset the convenience part is further
+            capped at the lowest `Placement::Cylinders` `low` (in whole
+            cylinders), i.e. the area ends right below the lowest
+            explicit partition. **It yields no further than the floor**,
+            which is exactly the 0.5.0 default: `max(one cylinder, rdsk
+            + needed + RDB_HEADROOM_BLOCKS)`. So `by_cylinders(0, …)` is
+            still refused, and a build whose own blocks need more than
+            the room below the explicit partition is still refused by
+            the existing overlap check — the same outcome as 0.5.0, never
+            a silent overlap. An explicit `reserved_blocks(n)` never
+            yields; `Placement::Size` partitions have no say (they are
+            placed *after* the area, so it cannot yield to them).
+            **A deliberate departure from upstream** amitools PR 296:
+            `rdbtool`'s default does not depend on partitions at all,
+            its `init` running before any `add`. This crate builds in
+            one step and *can* see the partitions, and using that keeps
+            cloning a layout by cylinders — from a 0.5.0 build, from
+            0.8.1, from any disk partitioned from cylinder 1 — working.
+            Tests: `the_default_area_yields_to_explicit_cylinders`,
+            `the_default_area_yields_no_further_than_its_floor`,
+            `the_yield_with_sized_and_explicit_partitions_mixed`. The
+            last pins one corner honestly: a *sized* partition added
+            before a low explicit range packs from the yielded
+            `rdb_LoCylinder` and so collides with that range
+            (`PartitionsOverlap`), where over 0.5.0's one cylinder a
+            small enough one would have fitted in front of it. A caller
+            who wants a partition below an explicit range gives it
+            explicit cylinders too (`layout()` says where they may
+            start).
+      - [x] **`RdbBuilder::layout()`, a public dry run.** With the area
+            depending on the partitions, a caller sizing a partition to
+            fill the disk can no longer assume "everything after cylinder
+            0", and the layout computation was private. `layout(&self) ->
+            Result<RdbLayout, BuildError<Infallible>>` returns exactly
+            what `build` would write — the private computation is now
+            `layout_for(sink_blocks)`, and both call it, so the two
+            cannot disagree; `build` adds only the sink's checks (block
+            size against the geometry's, `SinkTooSmall`). The dry run
+            checks the geometry's block size as `build` checks the
+            sink's, since the computation assumes a sane one. `Io` is
+            `Infallible` because nothing does I/O — and since
+            `Infallible` is `Display + Error + Clone + Eq`, `BuildError`'s
+            impls apply unchanged. **Adding `by_cylinders(lo, hi)` at the
+            previewed `lo_cylinder` does not move it**, despite the extra
+            `PART` block — the yield stops at `lo_cylinder` exactly —
+            except in one edge: the floor set the area and ended it on a
+            cylinder boundary (`high_rdsk_block + 1 + RDB_HEADROOM_BLOCKS
+            == lo_cylinder * cyl_blocks`), so one more block spills into
+            the next cylinder; the result is then `PartitionOverlapsRdbArea`
+            naming the cylinder that holds. Documented on `layout()` and
+            pinned by `a_range_at_the_previewed_lo_cylinder_does_not_move_it`;
+            `layout_is_what_build_writes` and
+            `layout_refuses_what_build_refuses` hold the two to the same
+            answers.
 - [x] **FSHD + LSEG writing**: `RdbBuilder::filesystem(FileSystemSpec)`,
       matching the `PartitionSpec` idiom — `FileSystemSpec::new(dostype,
       binary)` plus `version(major, minor)` and setters for the

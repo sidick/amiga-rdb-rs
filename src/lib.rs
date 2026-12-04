@@ -2827,6 +2827,14 @@ pub enum Placement {
     /// `de_HighCyl` will say. Placed where it says, not after the
     /// previous partition — a builder given only explicit ranges places
     /// nothing implicitly, and overlaps are refused rather than shuffled.
+    ///
+    /// The first cylinder free for partitions is not fixed: it is
+    /// whatever the RDB area leaves, which [`RdbBuilder::layout`]
+    /// reports before anything is written. Under the default area an
+    /// explicit range also moves it — the area's 512 KiB of convenience
+    /// ends below the lowest range given, so a layout cloned by
+    /// cylinders from an older disk still fits (see
+    /// [`RdbBuilder::reserved_blocks`] for how far that goes).
     Cylinders {
         /// `de_LowCyl`, the first cylinder.
         low: u32,
@@ -3033,6 +3041,14 @@ pub enum BuildError<E> {
     },
     /// A partition starts below `rdb_LoCylinder`, i.e. inside the
     /// reserved RDB area. The overlap this crate exists to refuse.
+    ///
+    /// Under the default area this is not the 512 KiB talking — that
+    /// gives way to an explicit range (see
+    /// [`RdbBuilder::reserved_blocks`]) — but the floor it cannot go
+    /// below: the range starts on cylinder 0, or the RDB blocks the
+    /// build itself writes, plus [`RDB_HEADROOM_BLOCKS`], reach past its
+    /// start. With an explicit [`RdbBuilder::reserved_blocks`] it is the
+    /// area as given.
     PartitionOverlapsRdbArea {
         /// The partition's name.
         name: String,
@@ -3587,12 +3603,26 @@ impl RdbBuilder {
     /// needs — so a caller who knows a driver is coming to such a disk
     /// should either build with it or say so here.
     ///
+    /// **The default yields to explicit cylinders.** A
+    /// [`Placement::Cylinders`] partition starting inside the 512 KiB
+    /// does not make the build fail: the area ends below it instead, so
+    /// a layout reproduced by cylinders — from an older build, from
+    /// `rdbtool` 0.8.1, from a disk partitioned from cylinder 1 — still
+    /// builds. It yields no further than this crate's default before the
+    /// 512 KiB: one cylinder, or what the build stores plus
+    /// [`RDB_HEADROOM_BLOCKS`] if that is more. A range on cylinder 0, or
+    /// one with less room below it than that, is still
+    /// [`BuildError::PartitionOverlapsRdbArea`]. Because the area now
+    /// depends on the partitions, [`layout`](Self::layout) is the way to
+    /// learn `rdb_LoCylinder` before choosing cylinders for them.
+    ///
     /// **The override** is for a caller reproducing an existing image's
     /// area, or one who knows exactly what it will store. In particular
     /// `reserved_blocks(geometry.cylinder_blocks() as u32)` reproduces
     /// the single cylinder `rdbtool` 0.8.1 reserves — and that this
     /// crate's default was until it followed amitools PR 296 — at the
-    /// cost of the room above.
+    /// cost of the room above. The override is taken as given and never
+    /// yields: an explicit partition inside it is refused.
     ///
     /// The count is from block 0, so it is also `rdb_RDBBlocksHi + 1`. A
     /// value too small for the `RDSK` and `PART` blocks the layout needs
@@ -3646,8 +3676,13 @@ impl RdbBuilder {
     /// # Cylinders
     ///
     /// `rdb_LoCylinder` is the first cylinder past the reserved area and
-    /// `rdb_HiCylinder` the geometry's last, both inclusive.
-    /// [`Placement::Size`] partitions are packed from `rdb_LoCylinder`
+    /// `rdb_HiCylinder` the geometry's last, both inclusive. Under the
+    /// default area the first depends on the partitions — the area's
+    /// 512 KiB gives way to the lowest [`Placement::Cylinders`] range,
+    /// down to the floor described at
+    /// [`reserved_blocks`](Self::reserved_blocks) — so
+    /// [`layout`](Self::layout) is how to learn it before choosing
+    /// cylinders. [`Placement::Size`] partitions are packed from `rdb_LoCylinder`
     /// upward in the order added, each starting on the cylinder after the
     /// previous one's last; [`Placement::Cylinders`] partitions go
     /// exactly where they say and do not move the packing cursor past
@@ -3673,7 +3708,7 @@ impl RdbBuilder {
             });
         }
 
-        let layout = self.layout(sink.block_count())?;
+        let layout = self.layout_for(sink.block_count())?;
 
         // Everything below is a write. Nothing above one wrote a byte,
         // which is the invariant the whole type exists for.
@@ -3737,11 +3772,101 @@ impl RdbBuilder {
         Ok(layout)
     }
 
+    /// The layout [`build`](Self::build) would write, computed without
+    /// writing anything — a dry run, with no sink in scope.
+    ///
+    /// # What it is for
+    ///
+    /// Mostly for learning `rdb_LoCylinder` before choosing cylinders.
+    /// Where the partitions may start is not a constant: it depends on
+    /// the default area's policy (see
+    /// [`reserved_blocks`](Self::reserved_blocks)), on the geometry, and
+    /// on what the build itself stores — so a caller filling the disk
+    /// with one [`Placement::Cylinders`] partition cannot assume
+    /// "everything after cylinder 0" and should ask instead:
+    /// [`lo_cylinder`](RdbLayout::lo_cylinder) and
+    /// [`hi_cylinder`](RdbLayout::hi_cylinder) of the preview are
+    /// exactly the range to pass to [`PartitionSpec::by_cylinders`]. It
+    /// is equally a preview — where sized partitions will land, how much
+    /// headroom the area keeps, whether a layout is refused and why —
+    /// for a caller that wants the answer before committing to a target.
+    ///
+    /// # Why it cannot disagree with `build`
+    ///
+    /// It is the same function: [`build`](Self::build) runs this
+    /// computation and then writes what it returned. The only checks
+    /// `build` makes on top are the ones about the sink, which a dry run
+    /// does not have — the sink's block size against the geometry's
+    /// ([`BuildError::BlockSizeMismatch`]) and its block count against
+    /// the layout's extent ([`BuildError::SinkTooSmall`]). The
+    /// geometry's own block size is checked here as `build` checks the
+    /// sink's, so an unusable one is
+    /// [`BuildError::UnsupportedBlockSize`] rather than a layout that no
+    /// sink could take. The `Io` parameter is
+    /// [`Infallible`](core::convert::Infallible) because nothing here
+    /// does I/O: [`BuildError::Io`] cannot be returned, and the type
+    /// says so.
+    ///
+    /// # Adding a partition at the reported `lo_cylinder`
+    ///
+    /// Does not move it, with one exception. The extra `PART` block
+    /// raises what the build needs by one, and the area's default only
+    /// yields to explicit ranges *down to* the floor described at
+    /// [`reserved_blocks`](Self::reserved_blocks) — so a range starting
+    /// at `lo_cylinder` takes the area exactly where the preview put
+    /// it. The exception is when the floor itself set the area and
+    /// ended it precisely on a cylinder boundary — when
+    /// `high_rdsk_block + 1 +` [`RDB_HEADROOM_BLOCKS`] equals
+    /// `lo_cylinder * cylinder_blocks` — so that one more block spills
+    /// into the next cylinder. That needs a build storing more than the
+    /// default area holds (several hundred KiB of drivers, or a tiny
+    /// capped disk) and an exact fit besides; there, the result is
+    /// [`BuildError::PartitionOverlapsRdbArea`], never an overlap, and
+    /// its `lo_cylinder` is the cylinder that holds — one later, a start
+    /// that the extra `PART` block no longer moves. An explicit
+    /// [`reserved_blocks`](Self::reserved_blocks) has no such edge: it
+    /// does not depend on the partitions at all.
+    ///
+    /// # Example: one partition filling the disk
+    ///
+    /// ```
+    /// use amiga_rdb::{PartitionSpec, RdbBuilder};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let builder = RdbBuilder::for_size(64 * 1024 * 1024, 512)?;
+    ///
+    /// // Ask where partitions may go, rather than assume it.
+    /// let preview = builder.layout()?;
+    /// let (lo, hi) = (preview.lo_cylinder, preview.hi_cylinder);
+    ///
+    /// let layout = builder
+    ///     .partition(PartitionSpec::by_cylinders(lo, hi).bootable(0))
+    ///     .layout()?;
+    /// assert_eq!(layout.lo_cylinder, lo);
+    /// assert_eq!(
+    ///     (layout.partitions[0].low_cyl, layout.partitions[0].high_cyl),
+    ///     (lo, hi)
+    /// );
+    /// // ...and then `.build(&mut disk)` writes exactly that.
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn layout(&self) -> Result<RdbLayout, BuildError<core::convert::Infallible>> {
+        let block_size = self.geometry.block_size;
+        if !block_size_ok(block_size) {
+            return Err(BuildError::UnsupportedBlockSize { block_size });
+        }
+        self.layout_for(None)
+    }
+
     /// The whole layout, or the first reason it cannot exist. Split out
     /// of [`build`](Self::build) so that "compute everything, then write"
     /// is structural rather than a discipline: this function has no sink
-    /// and so cannot write.
-    fn layout<E>(&self, sink_blocks: Option<u64>) -> Result<RdbLayout, BuildError<E>> {
+    /// and so cannot write. [`layout`](Self::layout) is the public face
+    /// of the same computation, with `sink_blocks` `None`.
+    ///
+    /// Assumes a block size [`block_size_ok`] accepts — both callers
+    /// check it first.
+    fn layout_for<E>(&self, sink_blocks: Option<u64>) -> Result<RdbLayout, BuildError<E>> {
         let g = self.geometry;
         let cyl_blocks = g.cylinder_blocks();
         if g.cylinders == 0 || cyl_blocks == 0 {
@@ -3956,8 +4081,9 @@ impl RdbBuilder {
     ///
     /// **Policy: enough whole cylinders to cover
     /// [`RDB_DEFAULT_AREA_BYTES`] (512 KiB), but never more than a
-    /// sixteenth of the disk and never less than one cylinder — or what
-    /// the layout needs plus headroom, whichever is larger.**
+    /// sixteenth of the disk, and ending below the lowest explicit
+    /// cylinder range if there is one — but never less than one cylinder
+    /// or what the layout needs plus headroom, whichever is larger.**
     ///
     /// The first half is the default `rdbtool` adopted after 0.8.1
     /// (amitools PR 296), and it replaces the one this crate originally
@@ -3981,16 +4107,33 @@ impl RdbBuilder {
     /// partitions, down to the single cylinder the format cannot go
     /// below.
     ///
-    /// The second half is unchanged and is about correctness rather than
-    /// convenience: where the build itself stores more than the default
-    /// covers — a large driver on a capped small disk, or several
-    /// drivers — the area grows to what is needed plus
+    /// **The 512 KiB yields to an explicit placement.** When any
+    /// partition is a [`Placement::Cylinders`] range, the convenience
+    /// part is further capped to end below the lowest such range's
+    /// `low` — an exact cylinder is a stated intent, and half a megabyte
+    /// of room for a driver that may never come is not worth refusing
+    /// it over. Without this a layout cloned by cylinders from a 0.5.0
+    /// build, or from `rdbtool` 0.8.1, or from any disk partitioned from
+    /// cylinder 1, would be refused on a disk it fits perfectly well. It
+    /// yields no further than the floor below, which is exactly this
+    /// crate's default before the 512 KiB: a range on cylinder 0, or one
+    /// with less room beneath it than the build's own blocks need, is
+    /// still [`BuildError::PartitionOverlapsRdbArea`], as it was then.
+    /// [`Placement::Size`] partitions have no say — they are placed
+    /// *after* the area, so it cannot yield to them. This is a deliberate
+    /// departure from `rdbtool`, whose default is fixed at `init`, before
+    /// any partition exists to yield to.
+    ///
+    /// The floor is about correctness rather than convenience: never
+    /// less than one cylinder, and where the build itself stores more
+    /// than the default covers — a large driver on a capped small disk,
+    /// or several drivers — the area grows to what is needed plus
     /// [`RDB_HEADROOM_BLOCKS`] of slack for later edits, rather than
     /// overflowing into the first partition.
     ///
     /// [`reserved_blocks`](Self::reserved_blocks) overrides this
-    /// entirely, for a caller reproducing an existing image's area —
-    /// `rdbtool` 0.8.1's one cylinder is
+    /// entirely, and never yields, for a caller reproducing an existing
+    /// image's area — `rdbtool` 0.8.1's one cylinder is
     /// `reserved_blocks(geometry.cylinder_blocks())` — or one who knows
     /// what it is about to store.
     fn default_reserved_blocks(&self, cyl_blocks: u64, needed: u64) -> u64 {
@@ -4008,10 +4151,34 @@ impl RdbBuilder {
         let cyl_bytes = cyl_blocks.saturating_mul(g.block_size as u64).max(1);
         let wanted_cyls = RDB_DEFAULT_AREA_BYTES.saturating_add(cyl_bytes - 1) / cyl_bytes;
         let disk_cap_cyls = g.cylinders as u64 / RDB_DEFAULT_AREA_DISK_DIVISOR;
-        let default_cyls = wanted_cyls.min(disk_cap_cyls).max(1);
-        let default_area = default_cyls.saturating_mul(cyl_blocks);
+        let mut convenience_cyls = wanted_cyls.min(disk_cap_cyls);
+        // The convenience gives way to a stated placement: it ends below
+        // the lowest explicit cylinder range. Only the convenience — the
+        // floor below is applied after, so a range on cylinder 0, or one
+        // with less room under it than the build's own blocks need, is
+        // still refused rather than written over.
+        if let Some(lowest) = self.lowest_explicit_cylinder() {
+            convenience_cyls = convenience_cyls.min(lowest as u64);
+        }
+        let convenience = convenience_cyls.saturating_mul(cyl_blocks);
+        // The floor is what the default was before the 512 KiB: one
+        // cylinder, or the build's own blocks plus headroom if larger.
         let with_headroom = (self.rdsk_block as u64 + needed).saturating_add(RDB_HEADROOM_BLOCKS);
-        default_area.max(with_headroom)
+        convenience.max(cyl_blocks).max(with_headroom)
+    }
+
+    /// The lowest `de_LowCyl` any [`Placement::Cylinders`] spec asks for,
+    /// or `None` when every partition is sized — the cylinder the default
+    /// area's convenience part yields to (see
+    /// [`default_reserved_blocks`](Self::default_reserved_blocks)).
+    fn lowest_explicit_cylinder(&self) -> Option<u32> {
+        self.specs
+            .iter()
+            .filter_map(|s| match s.placement {
+                Placement::Cylinders { low, .. } => Some(low),
+                Placement::Size(_) => None,
+            })
+            .min()
     }
 
     /// The `pb_DriveName` for every spec, explicit ones as given and the
@@ -9962,7 +10129,7 @@ mod tests {
             );
             assert_eq!(pr_296_area_cylinders(g), area_cyls as u64);
 
-            let layout = builder.layout::<()>(None).unwrap();
+            let layout = builder.layout().unwrap();
             let cyl_blocks = g.cylinder_blocks();
             let area_blocks = layout.rdb_blocks_hi as u64 + 1;
             assert_eq!(layout.rdb_blocks_lo, 0);
@@ -9999,7 +10166,7 @@ mod tests {
                     0x444F_5307,
                     fake_driver(lseg_blocks * LSEG_PAYLOAD),
                 ))
-                .layout::<()>(None)
+                .layout()
                 .unwrap()
         };
         let default_blocks = TEN_MIB_LO_CYL * 32;
@@ -10035,9 +10202,347 @@ mod tests {
             block_size: 512,
         };
         assert!(matches!(
-            RdbBuilder::new(geometry).layout::<()>(None),
+            RdbBuilder::new(geometry).layout(),
             Err(BuildError::RdbAreaTooSmall { .. })
         ));
+    }
+
+    /// The default area's 512 KiB gives way to an explicit cylinder
+    /// range: the area ends right below the lowest one, so a layout
+    /// reproduced by cylinders from a 0.5.0 build (or `rdbtool` 0.8.1,
+    /// or any disk partitioned from cylinder 1) still builds. A range at
+    /// or above where the default would have ended leaves it alone.
+    #[test]
+    fn the_default_area_yields_to_explicit_cylinders() {
+        let ten_mib = || RdbBuilder::for_size(TEN_MIB, 512).unwrap();
+
+        // Cylinder 1: the area shrinks to the one cylinder it was in
+        // 0.5.0, blocks 0..=31.
+        let (_disk, layout, rdb) = build_on(
+            ten_mib().partition(PartitionSpec::by_cylinders(1, 100)),
+            TEN_MIB_BLOCKS,
+            512,
+        );
+        assert_eq!((rdb.rdb_blocks_lo, rdb.rdb_blocks_hi), (0, 31));
+        assert_eq!(rdb.lo_cylinder, 1);
+        assert_eq!(layout.lo_cylinder, 1);
+        assert_eq!(
+            (rdb.partitions[0].low_cyl, rdb.partitions[0].high_cyl),
+            (1, 100)
+        );
+
+        // Cylinder 10: the area ends right below it, not at one cylinder
+        // — it yields only as far as it has to.
+        let (_disk, _layout, rdb) = build_on(
+            ten_mib().partition(PartitionSpec::by_cylinders(10, 100)),
+            TEN_MIB_BLOCKS,
+            512,
+        );
+        assert_eq!(rdb.rdb_blocks_hi, 10 * 32 - 1);
+        assert_eq!(rdb.lo_cylinder, 10);
+
+        // The lowest range is what counts, whatever order they come in.
+        let (_disk, _layout, rdb) = build_on(
+            ten_mib()
+                .partition(PartitionSpec::by_cylinders(200, 300))
+                .partition(PartitionSpec::by_cylinders(12, 100)),
+            TEN_MIB_BLOCKS,
+            512,
+        );
+        assert_eq!(rdb.lo_cylinder, 12);
+
+        // At or above the default's own end: untouched.
+        for low in [TEN_MIB_LO_CYL, 100] {
+            let (_disk, _layout, rdb) = build_on(
+                ten_mib().partition(PartitionSpec::by_cylinders(low, 300)),
+                TEN_MIB_BLOCKS,
+                512,
+            );
+            assert_eq!(rdb.rdb_blocks_hi, TEN_MIB_LO_CYL * 32 - 1, "low {low}");
+            assert_eq!(rdb.lo_cylinder, TEN_MIB_LO_CYL, "low {low}");
+        }
+    }
+
+    /// The yield stops at the floor that was the 0.5.0 default — one
+    /// cylinder, or the build's own blocks plus headroom — and an
+    /// explicit `reserved_blocks` never yields at all. Each is a
+    /// refusal before a byte is written, not a quiet overlap.
+    #[test]
+    fn the_default_area_yields_no_further_than_its_floor() {
+        let ten_mib = || RdbBuilder::for_size(TEN_MIB, 512).unwrap();
+
+        // Cylinder 0 is below the one-cylinder floor.
+        assert_refused(
+            ten_mib().partition(PartitionSpec::by_cylinders(0, 100)),
+            TEN_MIB_BLOCKS,
+            512,
+            BuildError::PartitionOverlapsRdbArea {
+                name: String::from("DH0"),
+                low_cyl: 0,
+                lo_cylinder: 1,
+            },
+        );
+
+        // A driver too large for the space below the explicit range:
+        // RDSK + PART + FSHD + 100 LSEG blocks is 103, plus headroom 119,
+        // which ends in cylinder 3 — so a range on cylinder 2 is refused
+        // and the error says where the partitions could start.
+        let driver = || FileSystemSpec::new(0x444F_5307, fake_driver(100 * LSEG_PAYLOAD));
+        assert_refused(
+            ten_mib()
+                .partition(PartitionSpec::by_cylinders(2, 100))
+                .filesystem(driver()),
+            TEN_MIB_BLOCKS,
+            512,
+            BuildError::PartitionOverlapsRdbArea {
+                name: String::from("DH0"),
+                low_cyl: 2,
+                lo_cylinder: 4,
+            },
+        );
+        // ...and that cylinder does hold. The area is then the whole of
+        // the space below the range (128 blocks, past the floor's 119):
+        // it yields only as far as the explicit range makes it.
+        let (_disk, _layout, rdb) = build_on(
+            ten_mib()
+                .partition(PartitionSpec::by_cylinders(4, 100))
+                .filesystem(driver()),
+            TEN_MIB_BLOCKS,
+            512,
+        );
+        assert_eq!(rdb.rdb_blocks_hi, 4 * 32 - 1);
+        assert_eq!(rdb.lo_cylinder, 4);
+        assert_eq!(rdb.high_rdsk_block, 102);
+
+        // An explicit area is a stated intent too, and it was stated
+        // first: it does not yield.
+        assert_refused(
+            ten_mib()
+                .reserved_blocks(TEN_MIB_LO_CYL * 32)
+                .partition(PartitionSpec::by_cylinders(1, 100)),
+            TEN_MIB_BLOCKS,
+            512,
+            BuildError::PartitionOverlapsRdbArea {
+                name: String::from("DH0"),
+                low_cyl: 1,
+                lo_cylinder: TEN_MIB_LO_CYL,
+            },
+        );
+    }
+
+    /// Sized and explicit partitions together. The yield follows the
+    /// explicit ranges only — a sized partition is placed *after* the
+    /// area, so the area cannot yield to it — and sized partitions pack
+    /// from wherever the area ended. Pinned as it falls out, including
+    /// the case that does not build: a sized partition added *before* a
+    /// low explicit range packs from the yielded `rdb_LoCylinder` and
+    /// so lands on that range. (Over one cylinder, as in 0.5.0, the
+    /// same small sized partition would have fitted in front of it.)
+    #[test]
+    fn the_yield_with_sized_and_explicit_partitions_mixed() {
+        let ten_mib = || RdbBuilder::for_size(TEN_MIB, 512).unwrap();
+        let extents = |rdb: &Rdb| -> Vec<(u32, u32)> {
+            rdb.partitions
+                .iter()
+                .map(|p| (p.low_cyl, p.high_cyl))
+                .collect()
+        };
+
+        // Explicit first: the area yields to cylinder 10, and the sized
+        // partition packs after the explicit one.
+        let (_disk, _layout, rdb) = build_on(
+            ten_mib()
+                .partition(PartitionSpec::by_cylinders(10, 20))
+                .partition(PartitionSpec::by_size(1024 * 1024)),
+            TEN_MIB_BLOCKS,
+            512,
+        );
+        assert_eq!(rdb.lo_cylinder, 10);
+        assert_eq!(extents(&rdb), [(10, 20), (21, 84)]);
+
+        // Sized first, explicit range above the default's end: no yield,
+        // the sized partition packs from cylinder 32 and clears it.
+        let (_disk, _layout, rdb) = build_on(
+            ten_mib()
+                .partition(PartitionSpec::by_size(1024 * 1024))
+                .partition(PartitionSpec::by_cylinders(100, 199)),
+            TEN_MIB_BLOCKS,
+            512,
+        );
+        assert_eq!(rdb.lo_cylinder, TEN_MIB_LO_CYL);
+        assert_eq!(extents(&rdb), [(TEN_MIB_LO_CYL, 95), (100, 199)]);
+
+        // Sized first, explicit range low: the area yields to cylinder
+        // 10, the five-cylinder sized partition packs from there, and
+        // the two collide.
+        assert_refused(
+            ten_mib()
+                .partition(PartitionSpec::by_size(5 * 16 * 1024))
+                .partition(PartitionSpec::by_cylinders(10, 20)),
+            TEN_MIB_BLOCKS,
+            512,
+            BuildError::PartitionsOverlap {
+                a_name: String::from("DH0"),
+                b_name: String::from("DH1"),
+                low_cyl: 10,
+                high_cyl: 14,
+            },
+        );
+    }
+
+    /// [`RdbBuilder::layout`] is the layout `build` writes — the same
+    /// function — across builders exercising each part of it: sized and
+    /// explicit partitions, a filesystem, an explicit area, an RDSK off
+    /// block 0, 4 KiB blocks.
+    #[test]
+    fn layout_is_what_build_writes() {
+        let ten_mib = || RdbBuilder::for_size(TEN_MIB, 512).unwrap();
+        let cases: Vec<(RdbBuilder, usize, usize)> = vec![
+            (ten_mib(), TEN_MIB_BLOCKS, 512),
+            (
+                ten_mib()
+                    .partition(PartitionSpec::by_size(4 * 1024 * 1024).bootable(0))
+                    .partition(PartitionSpec::by_cylinders(400, 639).named("WORK")),
+                TEN_MIB_BLOCKS,
+                512,
+            ),
+            (
+                ten_mib()
+                    .partition(PartitionSpec::by_cylinders(3, 300))
+                    .filesystem(FileSystemSpec::new(0x444F_5307, fake_driver(20_000))),
+                TEN_MIB_BLOCKS,
+                512,
+            ),
+            (
+                ten_mib()
+                    .reserved_blocks(200)
+                    .rdsk_block(3)
+                    .partition(PartitionSpec::by_size(1024 * 1024)),
+                TEN_MIB_BLOCKS,
+                512,
+            ),
+            (
+                RdbBuilder::for_size(TEN_MIB, 4096)
+                    .unwrap()
+                    .partition(PartitionSpec::by_size(4 * 1024 * 1024)),
+                (TEN_MIB / 4096) as usize,
+                4096,
+            ),
+        ];
+        for (builder, blocks, bs) in cases {
+            let preview = builder.layout().expect("layout");
+            let (_disk, built, _rdb) = build_on(builder, blocks, bs);
+            assert_eq!(preview, built);
+        }
+    }
+
+    /// And where `build` refuses, `layout` refuses identically — the
+    /// layout errors, that is; the sink's own checks (`SinkTooSmall`,
+    /// `BlockSizeMismatch`) are `build`'s alone, a dry run having no
+    /// sink. The two error types differ only in `Io`, which neither
+    /// returns here, so their `Debug` renderings are compared.
+    #[test]
+    fn layout_refuses_what_build_refuses() {
+        let ten_mib = || RdbBuilder::for_size(TEN_MIB, 512).unwrap();
+        let refused = [
+            ten_mib().partition(PartitionSpec::by_cylinders(0, 10)),
+            ten_mib().partition(PartitionSpec::by_cylinders(600, 700)),
+            ten_mib().partition(PartitionSpec::by_cylinders(200, 100)),
+            ten_mib().partition(PartitionSpec::by_size(TEN_MIB)),
+            ten_mib().partition(PartitionSpec::by_size(100)),
+            ten_mib()
+                .reserved_blocks(4)
+                .partition(PartitionSpec::by_size(16 * 1024))
+                .partition(PartitionSpec::by_size(16 * 1024))
+                .partition(PartitionSpec::by_size(16 * 1024))
+                .partition(PartitionSpec::by_size(16 * 1024)),
+        ];
+        for builder in refused {
+            let preview = builder.layout().expect_err("layout should refuse");
+            let mut disk = blank_disk(TEN_MIB_BLOCKS, 512);
+            let built = builder.build(&mut disk).expect_err("build should refuse");
+            assert_eq!(alloc::format!("{preview:?}"), alloc::format!("{built:?}"));
+        }
+
+        // Where `build` would see the sink's block size, `layout` checks
+        // the geometry's — including one too small for an LSEG header,
+        // which the layout arithmetic below the check would underflow on.
+        for block_size in [500, 4, 0, 64 * 1024] {
+            let geometry = Geometry {
+                cylinders: 100,
+                heads: 1,
+                sectors: 32,
+                block_size,
+            };
+            assert_eq!(
+                RdbBuilder::new(geometry).layout(),
+                Err(BuildError::UnsupportedBlockSize { block_size })
+            );
+        }
+    }
+
+    /// The fill-the-disk pattern `layout`'s docs give: a range starting
+    /// at the previewed `rdb_LoCylinder` does not move it, though it
+    /// adds a `PART` block to the area — across the default, a capped
+    /// tiny disk, 4 KiB blocks, a build with a driver, an explicit area,
+    /// and a builder that already has an explicit range higher up.
+    ///
+    /// Then the one documented exception, pinned: when the floor set the
+    /// area and ended it exactly on a cylinder boundary, the extra
+    /// `PART` block spills over and the start moves on by one — refused
+    /// with the cylinder that holds, which then does.
+    #[test]
+    fn a_range_at_the_previewed_lo_cylinder_does_not_move_it() {
+        let ten_mib = || RdbBuilder::for_size(TEN_MIB, 512).unwrap();
+        let fs = |lsegs: usize| FileSystemSpec::new(0x444F_5307, fake_driver(lsegs * LSEG_PAYLOAD));
+        let builders = [
+            ten_mib(),
+            RdbBuilder::for_size(1024 * 1024, 512).unwrap(),
+            RdbBuilder::for_size(TEN_MIB, 4096).unwrap(),
+            ten_mib().filesystem(fs(150)),
+            ten_mib().reserved_blocks(100),
+            ten_mib().partition(PartitionSpec::by_cylinders(500, 639)),
+            // The floor winning, but not on a boundary.
+            ten_mib().filesystem(fs(1005)),
+        ];
+        for builder in builders {
+            let preview = builder.layout().unwrap();
+            let hi = preview
+                .partitions
+                .first()
+                .map_or(preview.hi_cylinder, |p| p.low_cyl - 1);
+            let after = builder
+                .clone()
+                .partition(PartitionSpec::by_cylinders(preview.lo_cylinder, hi))
+                .layout()
+                .unwrap();
+            assert_eq!(after.lo_cylinder, preview.lo_cylinder);
+        }
+
+        // The exception. RDSK + FSHD + 1006 LSEG blocks + headroom is
+        // 1024 exactly — the default area, ending on cylinder 32.
+        let edge = ten_mib().filesystem(fs(1006));
+        let preview = edge.layout().unwrap();
+        assert_eq!(preview.lo_cylinder, TEN_MIB_LO_CYL);
+        assert_eq!(
+            preview.high_rdsk_block as u64 + 1 + RDB_HEADROOM_BLOCKS,
+            TEN_MIB_LO_CYL as u64 * 32
+        );
+        assert_eq!(
+            edge.clone()
+                .partition(PartitionSpec::by_cylinders(TEN_MIB_LO_CYL, 639))
+                .layout(),
+            Err(BuildError::PartitionOverlapsRdbArea {
+                name: String::from("DH0"),
+                low_cyl: TEN_MIB_LO_CYL,
+                lo_cylinder: TEN_MIB_LO_CYL + 1,
+            })
+        );
+        let moved = edge
+            .partition(PartitionSpec::by_cylinders(TEN_MIB_LO_CYL + 1, 639))
+            .layout()
+            .unwrap();
+        assert_eq!(moved.lo_cylinder, TEN_MIB_LO_CYL + 1);
     }
 
     /// `reserved_blocks(one cylinder)` reproduces the layout this
@@ -10179,7 +10684,10 @@ mod tests {
             },
         );
 
-        // A partition reaching into the reserved RDB area.
+        // A partition reaching into the reserved RDB area. The default
+        // area yields to an explicit range, but never below its one
+        // cylinder, so cylinder 0 is refused against an area ending
+        // there — see `the_default_area_yields_to_explicit_cylinders`.
         assert_refused(
             ten_mib().partition(PartitionSpec::by_cylinders(0, 10)),
             TEN_MIB_BLOCKS,
@@ -10187,7 +10695,7 @@ mod tests {
             BuildError::PartitionOverlapsRdbArea {
                 name: String::from("DH0"),
                 low_cyl: 0,
-                lo_cylinder: TEN_MIB_LO_CYL,
+                lo_cylinder: 1,
             },
         );
 
@@ -11130,7 +11638,7 @@ mod tests {
         }
         let builder = RdbBuilder::for_size(TEN_MIB, 512).unwrap();
         let cyl_blocks = builder.geometry.cylinder_blocks() as u32;
-        let default_lo_cyl = builder.layout::<()>(None).unwrap().lo_cylinder;
+        let default_lo_cyl = builder.layout().unwrap().lo_cylinder;
         assert_eq!(default_lo_cyl, TEN_MIB_LO_CYL);
 
         let rdb_cyls = alloc::format!("rdb_cyls={default_lo_cyl}");
@@ -12575,9 +13083,11 @@ mod tests {
             block_size: 512,
         })
         // Pinned to one cylinder: the default would cap at 128 / 16 = 8
-        // cylinders and swallow DH0's start at 4, and the remap tests
-        // are about partition extents, not the area. (32 blocks is
-        // this geometry's one cylinder: one head of 32 sectors.)
+        // cylinders and then yield to DH0's explicit start at 4, an
+        // area of cylinders 0..=3 that the remap tests have no reason to
+        // depend on — they are about partition extents, not the area.
+        // (32 blocks is this geometry's one cylinder: one head of 32
+        // sectors.)
         .reserved_blocks(32)
         .partition(PartitionSpec::by_cylinders(4, 59).named("DH0"))
         .partition(PartitionSpec::by_cylinders(64, 119).named("DH1"))
@@ -13920,6 +14430,8 @@ mod tests {
         let driver = fake_driver(2000);
         // The area pinned to one cylinder (see
         // `ten_mib_one_cylinder_area`) so DOOMED can start on cylinder 1.
+        // The default would now yield to it anyway; the pin keeps the
+        // area this test reasons about stated rather than derived.
         ten_mib_one_cylinder_area()
             .partition(PartitionSpec::by_cylinders(1, 100).named("DOOMED"))
             .partition(PartitionSpec::by_cylinders(200, 300).named("KEPT"))
@@ -14032,6 +14544,8 @@ mod tests {
         };
         // The area pinned to one cylinder (see
         // `ten_mib_one_cylinder_area`) so DOOMED can start on cylinder 1.
+        // The default would now yield to it anyway; the pin keeps the
+        // area this test reasons about stated rather than derived.
         ten_mib_one_cylinder_area()
             .partition(PartitionSpec::by_cylinders(1, 100).named("DOOMED"))
             .partition(PartitionSpec::by_cylinders(200, 300).named("KEPT"))
