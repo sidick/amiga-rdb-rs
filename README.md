@@ -41,6 +41,28 @@ device.
 conveniences. No dependencies. MSRV 1.63, tested in CI on that exact
 toolchain; raising it is a semver-visible change, not an accident.
 
+## Two block sizes
+
+An RDB disk has two, and they are easy to confuse:
+
+- **The device block size** (`rdb_BlockBytes`) — what `BlockSource`
+  reports and what `RdbBuilder::for_size(bytes, block_size)` takes. It
+  is a fact about the medium, not a setting: it must be the sector size
+  the disk is presented in when it is mounted, or the RDB is not found.
+  Use **512** for anything presented in 512-byte sectors, which
+  includes image files used as emulator hardfiles and CF/SD cards on an
+  IDE adapter. Use a larger value only for a device that really has
+  larger sectors.
+- **The filesystem block size** (`de_SizeBlock`) — per partition,
+  independent of the device's, set with
+  `PartitionSpec::size_block_longs` (in longwords: `1024` is 4 KiB).
+  **This is the one to raise for a large partition**, on a disk whose
+  device blocks stay 512 bytes.
+
+Every LBA in this crate's API is a device block. Which filesystem block
+sizes a filesystem accepts is the filesystem's business; this crate
+writes what it is told.
+
 ## Status
 
 Feature-complete against the plan: read, create and in-place editing
