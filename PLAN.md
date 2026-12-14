@@ -71,6 +71,19 @@ Everything the format can say, surfaced. Nothing here writes a byte.
       partition side by side. A synthetic mixed-`SizeBlock` fixture
       goes in the test suite so nothing ever assumes one value per
       disk.)
+      - [x] **Say which knob to reach for (2026-12, docs only).** The
+            docs kept the two sizes apart but pitched a larger
+            `rdb_BlockBytes` as "how RDB reaches modern media" without
+            the caveat that it is a fact about the device: a caller
+            building an image file could pass `for_size(bytes, 4096)` as
+            a large-disk setting and get an RDB that nothing reading the
+            file in 512-byte sectors will find. `RdbBuilder::for_size`,
+            `BlockSource`, `PartitionSpec::size_block_longs` and the
+            README now say so, and point at `de_SizeBlock` as the one to
+            raise. Worded as "match the sectors the disk is presented
+            in", not "Amigas only read 512": the second is not something
+            this project has verified against a driver, and the first is
+            true either way.
 - [x] **Overlap validation** (`Rdb::validate()`): reports (a)
       any chained block — PART, FSHD, LSEG, BADB — lying outside
       `rdb_RDBBlocksLo..=Hi`, and (b) any partition extent overlapping

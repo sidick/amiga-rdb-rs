@@ -160,6 +160,15 @@ use alloc::vec::Vec;
 /// `rdb_BlockBytes` is how RDB reaches modern media (4 KB → 16 TB), and
 /// such disks are in live use. Supported sizes are powers of two in
 /// [`MIN_BLOCK_SIZE`]`..=`[`MAX_BLOCK_SIZE`].
+///
+/// It is the size the medium is *presented* in, not a preference. A
+/// source must report the sector size whatever mounts the disk will
+/// see — 512 for an image file used as an emulator hardfile, whatever
+/// the drive says for real hardware — because an RDB laid out in one
+/// block size is simply not found by a reader using another. A caller
+/// after larger blocks for a large partition wants the filesystem's
+/// block size instead, which is per partition and independent of this
+/// one ([`PartitionSpec::size_block_longs`]).
 pub trait BlockSource {
     /// How this source reports a failed read. No bound is imposed here —
     /// a test's source may fail with `()` — but a source whose error is
@@ -2952,6 +2961,13 @@ impl PartitionSpec {
 
     /// Set `de_SizeBlock` in longwords — the filesystem block size, not
     /// the device's.
+    ///
+    /// This is the block size to raise for a large partition: `1024` is
+    /// a 4 KiB filesystem block, on a disk whose device blocks stay 512
+    /// bytes. The device's own block size is the `block_size` given to
+    /// [`RdbBuilder::for_size`], which follows the medium's sectors and
+    /// is not a tuning knob — see there for why the two must not be
+    /// confused.
     pub fn size_block_longs(mut self, longs: u32) -> Self {
         self.size_block_longs = Some(longs);
         self
@@ -3539,6 +3555,48 @@ impl RdbBuilder {
     /// with the geometry [`synthesize_geometry`] chooses — the entry
     /// point for a caller that has a size and no opinion about cylinders,
     /// which is most of them.
+    ///
+    /// # Which block size
+    ///
+    /// `block_size` is `rdb_BlockBytes`, the *device's* block size, and
+    /// it is a fact about the target rather than a setting: it has to be
+    /// the size of the sectors the disk is presented in when something
+    /// mounts it. A reader looks for the `RDSK` in the first
+    /// [`RDB_LOCATION_LIMIT`] blocks *of its own size* and follows every
+    /// chain pointer in those units, so an RDB written in 4096-byte
+    /// blocks onto a medium that is then read in 512-byte sectors is not
+    /// a slow disk or a degraded one — it is not found.
+    ///
+    /// That makes **512 the answer for anything presented in 512-byte
+    /// sectors**, which includes every image file handed to an emulator
+    /// as a hardfile and every CF or SD card on an IDE adapter. Pass a
+    /// larger value only for a device that really has larger sectors;
+    /// that is what the wider range is for, and the only way past the
+    /// 2 TB that 32-bit block fields allow at 512.
+    ///
+    /// It is in particular **not the knob for a large disk or a large
+    /// partition**. That one is the *filesystem* block size,
+    /// `de_SizeBlock`, which is per partition, independent of this, and
+    /// set with [`PartitionSpec::size_block_longs`] — in longwords, so
+    /// 4 KiB filesystem blocks on a 512-byte-block disk are:
+    ///
+    /// ```
+    /// use amiga_rdb::{PartitionSpec, RdbBuilder};
+    /// # fn main() -> Result<(), amiga_rdb::GeometryError> {
+    /// const GIB: u64 = 1024 * 1024 * 1024;
+    /// let builder = RdbBuilder::for_size(32 * GIB, 512)? // the device's sectors
+    ///     .partition(
+    ///         PartitionSpec::by_size(30 * GIB).size_block_longs(4096 / 4), // the filesystem's blocks
+    ///     );
+    /// # let _ = builder;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Which sizes a given filesystem accepts is that filesystem's
+    /// business, not the partition table's; this crate writes what it is
+    /// told. Left unset, `de_SizeBlock` matches the device block (see
+    /// [`envec_defaults::size_block_longs`]).
     pub fn for_size(total_bytes: u64, block_size: usize) -> Result<Self, GeometryError> {
         Ok(Self::new(synthesize_geometry(total_bytes, block_size)?))
     }
